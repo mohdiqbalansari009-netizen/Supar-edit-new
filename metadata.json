@@ -1,0 +1,6 @@
+{
+  "name": "SUPER EDIT",
+  "description": "SUPER EDIT — AI Video & Shorts Studio. Zero-cost AI studio for video & Shorts analysis, multilingual SEO generation (Hindi, Urdu, English), 9:16 Canvas thumbnails, missing-scene detection, and editing suggestions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
