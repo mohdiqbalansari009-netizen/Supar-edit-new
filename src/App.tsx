@@ -74,12 +74,29 @@ const TAB_ORDER: DashboardTab[] = [
   'report',
 ];
 
+function isValidHistoryItem(item: unknown): item is VideoAnalysisResult {
+  if (!item || typeof item !== 'object') return false;
+  const candidate = item as Record<string, unknown>;
+  return (
+    typeof candidate.id === 'string' &&
+    typeof candidate.sourceLabel === 'string' &&
+    typeof candidate.createdAt === 'string' &&
+    Boolean(candidate.videoAnalysis && typeof candidate.videoAnalysis === 'object') &&
+    Boolean(candidate.seo && typeof candidate.seo === 'object') &&
+    Array.isArray(candidate.thumbnailConcepts) &&
+    Array.isArray(candidate.missingParts) &&
+    Boolean(candidate.improvements && typeof candidate.improvements === 'object')
+  );
+}
+
 function loadSavedHistory(): VideoAnalysisResult[] {
   try {
-    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as VideoAnalysisResult[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidHistoryItem);
   } catch {
     return [];
   }
@@ -90,7 +107,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<DashboardTab>('upload');
   const [outputLanguage, setOutputLanguage] = useState<SeoOutputLanguage>('English');
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
-  const [isBooting, setIsBooting] = useState(true);
 
   // Free Tier API Status Test
   const [freeTierStatus, setFreeTierStatus] = useState<FreeTierStatus | null>(null);
@@ -130,12 +146,14 @@ export default function App() {
     };
   }, [previewUrl]);
 
-  // Persist history to localStorage
+  // Persist history to localStorage safely
   useEffect(() => {
     try {
-      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, 15)));
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, 15)));
+      }
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage quota or private-mode errors
     }
   }, [history]);
 
@@ -165,8 +183,6 @@ export default function App() {
 
   useEffect(() => {
     void handleTestFreeTier();
-    const timer = window.setTimeout(() => setIsBooting(false), 380);
-    return () => window.clearTimeout(timer);
   }, []);
 
   const saveAndOpenResult = async (result: VideoAnalysisResult, localVideoUrl?: string | null) => {
@@ -509,18 +525,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#05060b] text-slate-100 flex flex-col lg:flex-row">
-      {/* Studio Boot & Live Analysis Loading Screen */}
+      {/* Live Analysis Loading Screen */}
       <StudioLoadingScreen
-        visible={isBooting || isUploading || isAnalyzingYt}
-        mode={isBooting ? 'boot' : 'analysis'}
+        visible={isUploading || isAnalyzingYt}
+        mode="analysis"
         percent={isUploading ? uploadPercent : isAnalyzingYt ? 68 : undefined}
-        stageMessage={
-          isBooting
-            ? 'Loading SUPER EDIT Studio...'
-            : isAnalyzingYt
-              ? t.youtube.analyzingButton
-              : analysisStage
-        }
+        stageMessage={isAnalyzingYt ? t.youtube.analyzingButton : analysisStage}
       />
 
       {/* Desktop Pro Studio Sidebar (264px) */}

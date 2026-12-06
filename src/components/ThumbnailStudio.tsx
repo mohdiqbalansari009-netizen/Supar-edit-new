@@ -56,7 +56,22 @@ function ThumbnailCard({ index, concept, videoFrameUrl, t }: ThumbnailCardProps)
 
   const handleCopyPrompt = async () => {
     if (!concept.externalAiImagePrompt) return;
-    await navigator.clipboard.writeText(concept.externalAiImagePrompt);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(concept.externalAiImagePrompt);
+      } else {
+        throw new Error('Clipboard API unavailable');
+      }
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = concept.externalAiImagePrompt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
     setCopiedPrompt(true);
     setTimeout(() => setCopiedPrompt(false), 1800);
   };

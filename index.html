@@ -28,9 +28,52 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#05060a] text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-white">
+  <body class="bg-[#05060b] text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-white">
     <div id="root"></div>
+    <noscript>
+      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#05060b;color:#f1f5f9;font-family:system-ui,sans-serif;text-align:center;">
+        <div>
+          <h1 style="font-size:18px;font-weight:700;margin:0 0 8px;">SUPER EDIT — AI Video &amp; Shorts Studio</h1>
+          <p style="font-size:14px;color:#94a3b8;margin:0;">Please enable JavaScript in your browser to launch the studio.</p>
+        </div>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        function showBootError(msg) {
+          if (window.__SUPER_EDIT_MOUNTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+          var wrap = document.createElement('div');
+          wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#05060b;color:#f1f5f9;font-family:system-ui,sans-serif;';
+          var card = document.createElement('div');
+          card.style.cssText = 'max-width:420px;width:100%;background:#0b0d17;border:1px solid #1e293b;border-radius:14px;padding:20px;';
+          var title = document.createElement('div');
+          title.style.cssText = 'font-weight:700;font-size:16px;margin-bottom:8px;';
+          title.textContent = 'SUPER EDIT failed to initialize';
+          var detail = document.createElement('div');
+          detail.style.cssText = 'font-size:12px;color:#fda4af;font-family:monospace;word-break:break-word;margin-bottom:14px;';
+          detail.textContent = msg;
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Reload Page';
+          btn.style.cssText = 'padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
+          btn.onclick = function () { window.location.reload(); };
+          card.appendChild(title);
+          card.appendChild(detail);
+          card.appendChild(btn);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+        window.addEventListener('error', function (e) {
+          showBootError((e && e.message) || 'Script failed to load.');
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e && e.reason;
+          showBootError((r && r.message) || String(r || 'Unhandled startup error.'));
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-
