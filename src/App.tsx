@@ -28,7 +28,7 @@ import type {
   YoutubeInspectResponse,
 } from './types/analysis';
 import { TRANSLATIONS } from './i18n/translations';
-import { UploadPanel } from './components/UploadPanel';
+import { UploadPanel, type UploadProgressStage } from './components/UploadPanel';
 import { YoutubeLinkPanel } from './components/YoutubeLinkPanel';
 import { AnalysisView } from './components/AnalysisView';
 import { SeoView } from './components/SeoView';
@@ -47,12 +47,17 @@ import {
 import { safeFetchJson } from './utils/apiClient';
 
 const CHUNK_SIZE_BYTES = 1536 * 1024; // 1.5 MB chunks
+const ACTIVE_JOB_STORAGE_KEY = 'super_edit_active_analysis_job_v1';
 
 interface JobPollResponse {
   jobId: string;
-  status: 'queued' | 'optimizing' | 'analyzing' | 'completed' | 'failed';
+  status: 'queued' | 'processing' | 'analyzing' | 'completed' | 'failed';
+  stage?: 'uploading' | 'processing' | 'analyzing' | 'results' | 'failed';
   percent: number;
   stageMessage: string;
+  fileName?: string;
+  geminiFileState?: string;
+  transportMode?: 'files-api' | 'inline';
   result?: VideoAnalysisResult;
   error?: string;
   apiError?: string;
@@ -119,6 +124,17 @@ export default function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [analysisStage, setAnalysisStage] = useState('');
+  const [progressStage, setProgressStage] = useState<UploadProgressStage>('idle');
+  const [geminiFileState, setGeminiFileState] = useState<string | undefined>(undefined);
+  const [transportMode, setTransportMode] = useState<'files-api' | 'inline' | undefined>(undefined);
+  const [activeJobId, setActiveJobId] = useState<string | null>(() => {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return null;
+      return window.sessionStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [uploadError, setUploadError] = useState<ApiErrorResponse | null>(null);
   const [watermarkAutoInsertSignal, setWatermarkAutoInsertSignal] = useState(0);
 
@@ -224,11 +240,161 @@ export default function App() {
     setUploadError(null);
   };
 
+  // Persist active async job ID in sessionStorage so page refreshes / tab switches never lose progress
+  useEffect(() => {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      if (activeJobId) {
+        window.sessionStorage.setItem(ACTIVE_JOB_STORAGE_KEY, activeJobId);
+      } else {
+        window.sessionStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeJobId]);
+
+  // Background asynchronous poller for active analysis job (aligned with 210s backend watchdog)
+  useEffect(() => {
+    if (!activeJobId) return;
+
+    let cancelled = false;
+    setIsUploading(true);
+
+    const pollJob = async () => {
+      const maxPolls = 160; // ~240s at 1.5s interval (> 210s server watchdog so real backend error arrives first)
+      let consecutiveNetworkFailures = 0;
+
+      for (let poll = 0; poll < maxPolls; poll++) {
+        if (cancelled) return;
+        if (poll > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        }
+        if (cancelled) return;
+
+        const jobRes = await safeFetchJson<JobPollResponse>(
+          `/api/jobs/${encodeURIComponent(activeJobId)}`,
+        );
+
+        if (cancelled) return;
+
+        if (!jobRes.ok || !jobRes.data) {
+          // If server says 404 (expired job after reload), clear cleanly without false success
+          if (jobRes.status === 404) {
+            setActiveJobId(null);
+            setIsUploading(false);
+            setProgressStage('idle');
+            return;
+          }
+          consecutiveNetworkFailures += 1;
+          if (consecutiveNetworkFailures < 4) {
+            setAnalysisStage(
+              `Reconnecting to check background job status (${consecutiveNetworkFailures}/4)...`,
+            );
+            continue;
+          }
+          setUploadError(
+            jobRes.error || {
+              error: 'Lost connection while checking video analysis status.',
+              code: 'ANALYSIS_FAILED',
+            },
+          );
+          setActiveJobId(null);
+          setIsUploading(false);
+          setProgressStage('idle');
+          return;
+        }
+
+        consecutiveNetworkFailures = 0;
+        const job = jobRes.data;
+
+        if (typeof job.percent === 'number') {
+          setUploadPercent(Math.max(38, Math.min(99, job.percent)));
+        }
+        if (job.stageMessage) {
+          setAnalysisStage(job.stageMessage);
+        }
+        if (job.geminiFileState) {
+          setGeminiFileState(job.geminiFileState);
+        }
+        if (job.transportMode) {
+          setTransportMode(job.transportMode);
+        }
+
+        if (job.status === 'processing' || job.status === 'queued') {
+          setProgressStage('processing');
+        } else if (job.status === 'analyzing') {
+          setProgressStage('analyzing');
+        }
+
+        if (job.status === 'completed') {
+          const r = job.result;
+          const hasValidPayload =
+            Boolean(r) &&
+            Boolean(r?.videoAnalysis) &&
+            Boolean(r?.seo) &&
+            (r!.videoAnalysis.scenes.length > 0 || Boolean(r!.videoAnalysis.summary)) &&
+            (r!.seo.titles.length > 0 || Boolean(r!.seo.recommendedTitle));
+
+          setActiveJobId(null);
+          setIsUploading(false);
+
+          if (hasValidPayload && r) {
+            setUploadPercent(100);
+            setProgressStage('results');
+            setAnalysisStage('Analysis complete. Results ready.');
+            await saveAndOpenResult(r, previewUrl);
+            return;
+          }
+
+          setProgressStage('idle');
+          setUploadError({
+            error: 'Analysis finished without valid video or SEO results. Please retry.',
+            apiError: 'Server returned completed status with incomplete videoAnalysis/seo payload.',
+            code: 'ANALYSIS_FAILED',
+          });
+          return;
+        }
+
+        if (job.status === 'failed') {
+          setActiveJobId(null);
+          setIsUploading(false);
+          setProgressStage('idle');
+          setUploadError({
+            error: job.error || 'Video analysis failed on the server.',
+            apiError: job.apiError,
+            modelAttempted: job.modelAttempted,
+            code: job.code || 'ANALYSIS_FAILED',
+          });
+          return;
+        }
+      }
+
+      if (!cancelled) {
+        setActiveJobId(null);
+        setIsUploading(false);
+        setProgressStage('idle');
+        setUploadError({
+          error: 'Video analysis timed out waiting for Gemini Free Tier. Please retry or use a shorter clip.',
+          code: 'ANALYSIS_FAILED',
+        });
+      }
+    };
+
+    void pollJob();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeJobId]);
+
   const handleAnalyzeUpload = async () => {
     if (!selectedFile || isUploading) return;
     setIsUploading(true);
     setUploadError(null);
     setUploadPercent(4);
+    setProgressStage('uploading');
+    setGeminiFileState(undefined);
+    setTransportMode(selectedFile.size > 10 * 1024 * 1024 ? 'files-api' : 'inline');
     setAnalysisStage(t.upload.progressUploading);
 
     try {
@@ -258,6 +424,8 @@ export default function App() {
             code: 'ANALYSIS_FAILED',
           },
         );
+        setIsUploading(false);
+        setProgressStage('idle');
         return;
       }
 
@@ -270,9 +438,7 @@ export default function App() {
         const end = Math.min(selectedFile.size, start + chunkSize);
         const slice = selectedFile.slice(start, end);
 
-        setAnalysisStage(
-          `${t.upload.progressUploading} (${i + 1}/${totalChunks})`,
-        );
+        setAnalysisStage(`${t.upload.progressUploading} (${i + 1}/${totalChunks})`);
 
         const chunkRes = await safeFetchJson<{
           ok: boolean;
@@ -291,16 +457,19 @@ export default function App() {
               code: 'ANALYSIS_FAILED',
             },
           );
+          setIsUploading(false);
+          setProgressStage('idle');
           return;
         }
 
-        const pct = Math.min(50, Math.round(((i + 1) / totalChunks) * 46) + 4);
+        const pct = Math.min(36, Math.round(((i + 1) / totalChunks) * 32) + 4);
         setUploadPercent(pct);
       }
 
-      // Step 3: Trigger async server-side optimization & Gemini Free Tier analysis job
-      setUploadPercent(52);
-      setAnalysisStage(t.upload.progressProcessing);
+      // Step 3: Trigger asynchronous server-side processing & Gemini Free Tier job
+      setUploadPercent(38);
+      setProgressStage('processing');
+      setAnalysisStage('Upload complete. Processing video for Gemini Free Tier...');
 
       const completeRes = await safeFetchJson<{
         jobId: string;
@@ -320,68 +489,20 @@ export default function App() {
             code: 'ANALYSIS_FAILED',
           },
         );
+        setIsUploading(false);
+        setProgressStage('idle');
         return;
       }
 
-      const { jobId } = completeRes.data;
-
-      // Step 4: Poll lightweight JSON job status until completed or failed
-      const maxPolls = 120; // up to ~2.5 minutes
-      for (let poll = 0; poll < maxPolls; poll++) {
-        await new Promise((resolve) => setTimeout(resolve, 1250));
-        const jobRes = await safeFetchJson<JobPollResponse>(
-          `/api/jobs/${encodeURIComponent(jobId)}`,
-        );
-
-        if (!jobRes.ok || !jobRes.data) {
-          setUploadError(
-            jobRes.error || {
-              error: 'Lost connection while checking video analysis status.',
-              code: 'ANALYSIS_FAILED',
-            },
-          );
-          return;
-        }
-
-        const job = jobRes.data;
-        if (typeof job.percent === 'number') {
-          setUploadPercent(Math.max(52, Math.min(99, job.percent)));
-        }
-        if (job.stageMessage) {
-          setAnalysisStage(job.stageMessage);
-        }
-
-        if (job.status === 'completed') {
-          if (job.result && job.result.videoAnalysis && job.result.seo) {
-            setUploadPercent(100);
-            await saveAndOpenResult(job.result, previewUrl);
-            return;
-          }
-          setUploadError({
-            error: 'Analysis completed without valid SEO & scene data.',
-            apiError: 'Server returned completed status but missing videoAnalysis/seo payload.',
-            code: 'ANALYSIS_FAILED',
-          });
-          return;
-        }
-
-        if (job.status === 'failed') {
-          setUploadError({
-            error: job.error || 'Video analysis failed on the server.',
-            apiError: job.apiError,
-            modelAttempted: job.modelAttempted,
-            code: job.code || 'ANALYSIS_FAILED',
-          });
-          return;
-        }
-      }
-
+      // Hand off to resilient background poller so user does not have to wait on a blocked screen
+      setActiveJobId(completeRes.data.jobId);
+    } catch (err) {
       setUploadError({
-        error: 'Video analysis timed out waiting for Gemini Free Tier. Please try a shorter clip.',
+        error: err instanceof Error ? err.message : 'Unexpected upload error.',
         code: 'ANALYSIS_FAILED',
       });
-    } finally {
       setIsUploading(false);
+      setProgressStage('idle');
     }
   };
 
@@ -525,12 +646,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#05060b] text-slate-100 flex flex-col lg:flex-row">
-      {/* Live Analysis Loading Screen */}
+      {/* Live YouTube Loading Screen (Upload Video runs non-blocking asynchronously!) */}
       <StudioLoadingScreen
-        visible={isUploading || isAnalyzingYt}
+        visible={isAnalyzingYt}
         mode="analysis"
-        percent={isUploading ? uploadPercent : isAnalyzingYt ? 68 : undefined}
-        stageMessage={isAnalyzingYt ? t.youtube.analyzingButton : analysisStage}
+        percent={isAnalyzingYt ? 68 : undefined}
+        stageMessage={t.youtube.analyzingButton}
       />
 
       {/* Desktop Pro Studio Sidebar (264px) */}
@@ -747,6 +868,28 @@ export default function App() {
           </div>
         )}
 
+        {/* Non-Blocking Background Analysis Progress Banner when browsing other tabs */}
+        {isUploading && activeTab !== 'upload' && (
+          <div className="px-4 sm:px-6 pt-3">
+            <div className="max-w-6xl mx-auto px-3.5 py-2.5 rounded-xl border border-blue-500/40 bg-[#0b0f1f] flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400 shrink-0" />
+                <span className="text-slate-200 truncate">{analysisStage || 'Analyzing video in background...'}</span>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="font-mono tabular-nums text-sky-300">{uploadPercent}%</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('upload')}
+                  className="text-xs font-semibold text-sky-300 hover:text-sky-200 underline underline-offset-2 whitespace-nowrap cursor-pointer"
+                >
+                  View Progress
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Main Content Viewport */}
         <main className="flex-1 px-4 sm:px-6 lg:px-8 pt-5 pb-24 lg:py-8">
           <div className="max-w-6xl mx-auto">
@@ -759,10 +902,19 @@ export default function App() {
                 isAnalyzing={isUploading}
                 uploadPercent={uploadPercent}
                 analysisStage={analysisStage}
+                progressStage={progressStage}
+                geminiFileState={geminiFileState}
+                transportMode={transportMode}
                 error={uploadError}
-                onSelectFile={handleSelectFile}
+                onSelectFile={(file) => {
+                  setProgressStage('idle');
+                  handleSelectFile(file);
+                }}
                 onDurationLoaded={setVideoDuration}
-                onClearFile={handleClearFile}
+                onClearFile={() => {
+                  setProgressStage('idle');
+                  handleClearFile();
+                }}
                 onChangeOutputLanguage={setOutputLanguage}
                 onAnalyze={handleAnalyzeUpload}
                 onOpenWatermark={() => {

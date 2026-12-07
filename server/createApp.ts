@@ -400,21 +400,45 @@ export function createApiApp(): Express {
     }
 
     deleteChunkSession(uploadId);
-    const job = createAnalysisJob();
+    const job = createAnalysisJob({
+      fileName: session.originalName,
+      fileSizeBytes: session.receivedBytes,
+    });
 
     res.status(202).json({
       jobId: job.jobId,
       status: job.status,
+      stage: job.stage,
       percent: job.percent,
       stageMessage: job.stageMessage,
     });
 
+    // Backend hard watchdog (210s) — aligned with frontend async polling so client always gets real failure reason
+    const BACKEND_JOB_WATCHDOG_MS = 210_000;
+    let settled = false;
+    const watchdog = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      console.error(`[SUPER EDIT Job] Watchdog timeout jobId=${job.jobId} after 210s`);
+      updateAnalysisJob(job.jobId, {
+        status: 'failed',
+        stage: 'failed',
+        percent: 100,
+        stageMessage: 'Analysis timed out.',
+        error:
+          'Video analysis exceeded the server processing limit on Gemini Free Tier. Please retry or try a shorter clip.',
+        apiError: 'Backend watchdog triggered after 210s waiting for Gemini API.',
+        code: 'ANALYSIS_FAILED',
+      });
+    }, BACKEND_JOB_WATCHDOG_MS);
+
     void (async () => {
       try {
         updateAnalysisJob(job.jobId, {
-          status: 'optimizing',
-          percent: 56,
-          stageMessage: 'Optimizing video for fast Gemini Free Tier analysis...',
+          status: 'processing',
+          stage: 'processing',
+          percent: 42,
+          stageMessage: 'Processing video and preparing Gemini Free Tier upload...',
         });
 
         const result = await analyzeUploadedVideo({
@@ -424,25 +448,40 @@ export function createApiApp(): Express {
           fileSizeBytes: session.receivedBytes,
           durationSeconds: session.durationSeconds,
           outputLanguage: session.outputLanguage,
-          onProgress: (stage, percent) => {
+          onProgress: (update) => {
+            if (settled) return;
             updateAnalysisJob(job.jobId, {
-              status: percent < 65 ? 'optimizing' : 'analyzing',
-              percent,
-              stageMessage: stage,
+              status: update.stage === 'analyzing' ? 'analyzing' : 'processing',
+              stage: update.stage,
+              percent: update.percent,
+              stageMessage: update.message,
+              geminiFileState: update.geminiFileState,
+              transportMode: update.transportMode,
             });
           },
         });
 
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+
         updateAnalysisJob(job.jobId, {
           status: 'completed',
+          stage: 'results',
           percent: 100,
-          stageMessage: 'Analysis complete.',
+          stageMessage: 'Analysis complete. Results ready.',
+          geminiFileState: 'ACTIVE',
           result,
         });
       } catch (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+
         if (err instanceof FreeTierApiError) {
           updateAnalysisJob(job.jobId, {
             status: 'failed',
+            stage: 'failed',
             percent: 100,
             stageMessage: 'Analysis failed.',
             error: err.message,
@@ -454,6 +493,7 @@ export function createApiApp(): Express {
           const detail = err instanceof Error ? err.message : String(err);
           updateAnalysisJob(job.jobId, {
             status: 'failed',
+            stage: 'failed',
             percent: 100,
             stageMessage: 'Analysis failed.',
             error: 'Video analysis failed unexpectedly on the server.',
@@ -462,6 +502,7 @@ export function createApiApp(): Express {
           });
         }
       } finally {
+        clearTimeout(watchdog);
         await fs.unlink(session.filePath).catch(() => {});
       }
     })();

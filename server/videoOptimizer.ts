@@ -31,8 +31,8 @@ export async function prepareVideoForFreeTier(params: {
     throw new Error('Invalid video path outside temporary upload directory.');
   }
 
-  // Small MP4s under 3 MB are already fast enough to send directly
-  if (params.fileSizeBytes <= 3 * 1024 * 1024 && params.mimeType === 'video/mp4') {
+  // Very tiny MP4s under 400 KB are already compact enough to send directly
+  if (params.fileSizeBytes <= 400 * 1024 && params.mimeType === 'video/mp4') {
     return {
       filePath: resolvedInput,
       mimeType: 'video/mp4',
@@ -55,24 +55,28 @@ export async function prepareVideoForFreeTier(params: {
       'ffmpeg',
       [
         '-y',
+        '-threads',
+        '0',
         '-i',
         resolvedInput,
         '-vf',
-        "scale='min(540,iw)':-2",
+        "scale='min(420,iw)':-2",
         '-r',
-        '2',
+        '1.5',
         '-c:v',
         'libx264',
         '-preset',
         'ultrafast',
         '-crf',
-        '28',
+        '30',
         '-pix_fmt',
         'yuv420p',
         '-c:a',
         'aac',
         '-b:a',
-        '64k',
+        '48k',
+        '-ar',
+        '24000',
         '-ac',
         '1',
         '-movflags',

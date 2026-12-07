@@ -1,8 +1,15 @@
 import { useRef, useState } from 'react';
-import { AlertCircle, Film, Loader2, RefreshCw, Stamp, Trash2, Upload } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Film, Loader2, RefreshCw, Stamp, Trash2, Upload } from 'lucide-react';
 import type { ApiErrorResponse, SeoOutputLanguage } from '../types/analysis';
 import type { Translations } from '../i18n/translations';
 import { formatBytes, formatDuration } from '../utils/formatters';
+
+export type UploadProgressStage =
+  | 'idle'
+  | 'uploading'
+  | 'processing'
+  | 'analyzing'
+  | 'results';
 
 interface UploadPanelProps {
   selectedFile: File | null;
@@ -12,6 +19,9 @@ interface UploadPanelProps {
   isAnalyzing: boolean;
   uploadPercent: number;
   analysisStage: string;
+  progressStage: UploadProgressStage;
+  geminiFileState?: string;
+  transportMode?: 'files-api' | 'inline';
   error: ApiErrorResponse | null;
   onSelectFile: (file: File) => void;
   onDurationLoaded: (seconds: number) => void;
@@ -34,6 +44,9 @@ export function UploadPanel({
   isAnalyzing,
   uploadPercent,
   analysisStage,
+  progressStage,
+  geminiFileState,
+  transportMode,
   error,
   onSelectFile,
   onDurationLoaded,
@@ -237,18 +250,71 @@ export function UploadPanel({
             )}
           </button>
 
-          {/* Progress Indicator */}
-          {isAnalyzing && (
-            <div className="space-y-2 pt-1">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300">{analysisStage}</span>
-                <span className="font-mono text-indigo-300 tabular-nums">{uploadPercent}%</span>
+          {/* Real 4-Stage Asynchronous Progress Pipeline */}
+          {(isAnalyzing || progressStage === 'results') && (
+            <div className="space-y-3 pt-1 p-3.5 rounded-xl bg-[#070912] border border-blue-500/30">
+              <div className="grid grid-cols-4 gap-1.5">
+                {(
+                  [
+                    { key: 'uploading', label: 'Uploading' },
+                    { key: 'processing', label: 'Processing' },
+                    { key: 'analyzing', label: 'Gemini AI' },
+                    { key: 'results', label: 'Results' },
+                  ] as const
+                ).map((step, idx) => {
+                  const order: Record<UploadProgressStage, number> = {
+                    idle: -1,
+                    uploading: 0,
+                    processing: 1,
+                    analyzing: 2,
+                    results: 3,
+                  };
+                  const currentIdx = order[progressStage];
+                  const isDone = currentIdx > idx || progressStage === 'results';
+                  const isCurrent = currentIdx === idx && progressStage !== 'results';
+                  return (
+                    <div
+                      key={step.key}
+                      className={`px-2 py-1.5 rounded-lg text-center border text-[10px] font-medium transition-colors ${
+                        isDone
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : isCurrent
+                            ? 'bg-blue-600/20 border-sky-400/60 text-white'
+                            : 'bg-[#0b0d17] border-slate-800 text-slate-500'
+                      }`}
+                    >
+                      <span className="inline-flex items-center justify-center gap-1 whitespace-nowrap">
+                        {isDone && <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                        {isCurrent && <Loader2 className="w-3 h-3 animate-spin shrink-0 text-sky-400" />}
+                        <span>{step.label}</span>
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
+
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-slate-200 leading-snug">{analysisStage}</span>
+                <span className="font-mono text-sky-300 tabular-nums shrink-0">
+                  {uploadPercent}%
+                </span>
+              </div>
+
               <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-violet-500 to-blue-500 transition-all duration-300"
-                  style={{ width: `${Math.max(8, uploadPercent)}%` }}
+                  className="h-full bg-gradient-to-r from-violet-500 via-blue-500 to-sky-400 transition-all duration-300"
+                  style={{ width: `${Math.max(6, Math.min(100, uploadPercent))}%` }}
                 />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>Runs asynchronously — you can switch tabs freely while waiting.</span>
+                {(transportMode || geminiFileState) && (
+                  <span className="font-mono text-sky-300/90 shrink-0">
+                    {transportMode === 'files-api' ? 'Gemini Files API' : 'Direct Stream'}
+                    {geminiFileState ? ` · ${geminiFileState}` : ''}
+                  </span>
+                )}
               </div>
             </div>
           )}

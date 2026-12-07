@@ -5,16 +5,28 @@ import type { SeoOutputLanguage, VideoAnalysisResult } from '../src/types/analys
 
 export type AnalysisJobStatus =
   | 'queued'
-  | 'optimizing'
+  | 'processing'
   | 'analyzing'
   | 'completed'
+  | 'failed';
+
+export type AnalysisProgressStage =
+  | 'uploading'
+  | 'processing'
+  | 'analyzing'
+  | 'results'
   | 'failed';
 
 export interface AnalysisJob {
   jobId: string;
   status: AnalysisJobStatus;
+  stage: AnalysisProgressStage;
   percent: number;
   stageMessage: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  geminiFileState?: string;
+  transportMode?: 'files-api' | 'inline';
   createdAt: number;
   updatedAt: number;
   result?: VideoAnalysisResult;
@@ -93,15 +105,21 @@ export function deleteChunkSession(uploadId: string): void {
   uploadSessions.delete(uploadId);
 }
 
-export function createAnalysisJob(): AnalysisJob {
+export function createAnalysisJob(meta?: {
+  fileName?: string;
+  fileSizeBytes?: number;
+}): AnalysisJob {
   pruneExpired();
   const jobId = crypto.randomUUID();
   const now = Date.now();
   const job: AnalysisJob = {
     jobId,
     status: 'queued',
-    percent: 52,
-    stageMessage: 'Video received on server. Preparing for Gemini Free Tier analysis...',
+    stage: 'processing',
+    percent: 38,
+    stageMessage: 'Upload complete. Starting video processing...',
+    fileName: meta?.fileName,
+    fileSizeBytes: meta?.fileSizeBytes,
     createdAt: now,
     updatedAt: now,
   };
@@ -132,7 +150,7 @@ function pruneExpired(): void {
     }
   }
   for (const [id, job] of analysisJobs.entries()) {
-    if (now - job.updatedAt > 20 * 60 * 1000) {
+    if (now - job.updatedAt > 25 * 60 * 1000) {
       analysisJobs.delete(id);
     }
   }

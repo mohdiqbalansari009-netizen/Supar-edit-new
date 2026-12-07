@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   FreeTierStatus,
   SeoOutputLanguage,
@@ -10,17 +10,65 @@ import { prepareVideoForFreeTier } from './videoOptimizer.js';
 
 /**
  * STRICT ZERO-COST FREE-TIER ALLOWLIST ONLY.
- * Paid-only models (gemini-4-neon, gemini-4-carbon, gemini-4-argon,
- * gemini-3.1-flash-lite-image, gemini-nano-banana-2.1, etc.) are strictly excluded.
- * Verified available free-tier models are ordered first to avoid wasted 404 hops.
+ * Paid-only models are strictly excluded.
+ * gemini-3.5-flash-lite is primary with free-tier fallbacks.
  */
 export const FREE_TIER_MODELS = [
+  'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-4-hydrogen',
-  'gemini-2.5-flash-lite',
 ] as const;
 
 export type FreeTierModel = (typeof FREE_TIER_MODELS)[number];
+
+const FILES_API_THRESHOLD_BYTES = 10 * 1024 * 1024; // Strictly use Gemini Files API above 10 MB
+const FILES_UPLOAD_TIMEOUT_MS = 120_000;
+const FILES_POLL_MAX_WAIT_MS = 90_000;
+const GENERATE_CONTENT_TIMEOUT_MS = 95_000;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isTransientRetryableError(err: unknown): { retryable: boolean; status: number } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  const status =
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : 0;
+
+  const is429 =
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests');
+  const is503 =
+    status === 503 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded');
+
+  return { retryable: is429 || is503, status: is429 ? 429 : is503 ? 503 : status };
+}
 
 const ALLOWED_LANGUAGES = new Set<SeoOutputLanguage>([
   'English',
@@ -614,37 +662,72 @@ function parseModelJson(rawText: string): Record<string, unknown> {
 async function runWithFreeTierModels(
   ai: GoogleGenAI,
   parts: Array<Record<string, unknown>>,
+  onStageNote?: (message: string) => void,
 ): Promise<{ text: string; modelUsed: FreeTierModel }> {
   let lastError: ReturnType<typeof classifyGeminiError> | null = null;
 
   for (const model of FREE_TIER_MODELS) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: { parts: parts as never },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: ANALYSIS_RESPONSE_SCHEMA,
-        },
-      });
-
-      const text = response.text?.trim();
-      if (!text) {
-        throw new Error(`Model ${model} returned an empty analysis response.`);
-      }
-      return { text, modelUsed: model };
-    } catch (err) {
-      const info = classifyGeminiError(err, model);
-      lastError = info;
-      if (!info.retryableNextModel) {
-        throw new FreeTierApiError(
-          info.message,
-          info.status,
-          info.code,
-          false,
-          info.apiError,
-          model,
+    // Controlled retries with exponential backoff for temporary 429 / 503 errors (max 2 retries)
+    const retryDelaysMs = [2000, 4500];
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      const attemptStart = Date.now();
+      try {
+        console.log(
+          `[SUPER EDIT Gemini] generateContent model=${model} attempt=${attempt + 1}`,
         );
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: { parts: parts as never },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: ANALYSIS_RESPONSE_SCHEMA,
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          }),
+          GENERATE_CONTENT_TIMEOUT_MS,
+          `Gemini ${model} analysis`,
+        );
+
+        const text = response.text?.trim();
+        if (!text) {
+          throw new Error(`Model ${model} returned an empty analysis response.`);
+        }
+        console.log(
+          `[SUPER EDIT Gemini] generateContent OK model=${model} ms=${Date.now() - attemptStart}`,
+        );
+        return { text, modelUsed: model };
+      } catch (err) {
+        const info = classifyGeminiError(err, model);
+        lastError = info;
+        console.warn(
+          `[SUPER EDIT Gemini] generateContent FAIL model=${model} attempt=${attempt + 1} status=${info.status} ms=${Date.now() - attemptStart} err=${info.apiError}`,
+        );
+
+        if (!info.retryableNextModel) {
+          throw new FreeTierApiError(
+            info.message,
+            info.status,
+            info.code,
+            false,
+            info.apiError,
+            model,
+          );
+        }
+
+        const transient = isTransientRetryableError(err);
+        if (transient.retryable && attempt < retryDelaysMs.length) {
+          const waitMs = retryDelaysMs[attempt];
+          const reasonLabel = transient.status === 429 ? '429 rate limit' : '503 temporary load';
+          onStageNote?.(
+            `Temporary ${reasonLabel} on ${model} — retrying automatically (${attempt + 2}/${retryDelaysMs.length + 1})...`,
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
+        break;
       }
     }
   }
@@ -663,40 +746,125 @@ async function uploadAndWaitForActiveFile(
   ai: GoogleGenAI,
   filePath: string,
   mimeType: string,
+  onPollProgress?: (message: string, percent: number, fileState: string) => void,
 ): Promise<{ uri: string; mimeType: string; name: string }> {
-  const uploaded = await ai.files.upload({
-    file: filePath,
-    config: { mimeType },
-  });
+  const uploadStart = Date.now();
+  onPollProgress?.('Uploading video to Gemini Files API...', 52, 'UPLOADING');
 
-  if (!uploaded.name) {
-    throw new Error('Gemini Files API did not return a file resource name.');
+  let uploaded: Awaited<ReturnType<typeof ai.files.upload>> | null = null;
+  let lastUploadErr: unknown = null;
+
+  // Controlled retry on temporary 429 / 503 during Files API upload
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      uploaded = await withTimeout(
+        ai.files.upload({
+          file: filePath,
+          config: { mimeType },
+        }),
+        FILES_UPLOAD_TIMEOUT_MS,
+        'Gemini Files API upload',
+      );
+      break;
+    } catch (err) {
+      lastUploadErr = err;
+      const transient = isTransientRetryableError(err);
+      if (transient.retryable && attempt === 0) {
+        onPollProgress?.(
+          `Temporary Gemini Files API ${transient.status || 'network'} error — retrying upload...`,
+          50,
+          'RETRYING_UPLOAD',
+        );
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        continue;
+      }
+      throw err;
+    }
   }
 
+  if (!uploaded?.name) {
+    throw lastUploadErr instanceof Error
+      ? lastUploadErr
+      : new Error('Gemini Files API did not return a file resource name.');
+  }
+
+  console.log(
+    `[SUPER EDIT Gemini] files.upload OK name=${uploaded.name} state=${uploaded.state} ms=${Date.now() - uploadStart}`,
+  );
+
   let current = uploaded;
-  const maxAttempts = 40;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (current.state === 'ACTIVE') {
+  const pollStart = Date.now();
+  let pollCount = 0;
+  let consecutivePollErrors = 0;
+
+  while (Date.now() - pollStart < FILES_POLL_MAX_WAIT_MS) {
+    const state = String(current.state || 'PROCESSING');
+    if (state === 'ACTIVE') {
       if (!current.uri) {
-        throw new Error('Uploaded Gemini file became active without a URI.');
+        throw new Error('Uploaded Gemini file reached ACTIVE state without a usable URI.');
       }
+      console.log(
+        `[SUPER EDIT Gemini] files.get ACTIVE name=${uploaded.name} polls=${pollCount} totalMs=${Date.now() - uploadStart}`,
+      );
+      onPollProgress?.('Gemini file is ACTIVE and ready for AI analysis.', 68, 'ACTIVE');
       return {
         uri: current.uri,
         mimeType: current.mimeType || mimeType,
         name: current.name || uploaded.name,
       };
     }
-    if (current.state === 'FAILED') {
+
+    if (state === 'FAILED') {
       const failReason =
         current.error?.message ||
         'Gemini Files API could not decode this video format. Try standard MP4 (H.264/AAC).';
       throw new Error(failReason);
     }
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    current = await ai.files.get({ name: uploaded.name });
+
+    pollCount += 1;
+    const progressPct = Math.min(66, 54 + pollCount * 2);
+    onPollProgress?.(
+      `Processing video in Gemini Files API (${state}, check #${pollCount})...`,
+      progressPct,
+      state,
+    );
+
+    const delayMs = pollCount <= 4 ? 1500 : 2500;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+    try {
+      current = await withTimeout(
+        ai.files.get({ name: uploaded.name }),
+        20_000,
+        'Gemini Files status poll',
+      );
+      consecutivePollErrors = 0;
+    } catch (pollErr) {
+      consecutivePollErrors += 1;
+      const transient = isTransientRetryableError(pollErr);
+      console.warn(
+        `[SUPER EDIT Gemini] files.get poll error #${consecutivePollErrors}: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
+      );
+      if (!transient.retryable && consecutivePollErrors >= 3) {
+        throw pollErr;
+      }
+      if (consecutivePollErrors >= 5) {
+        throw pollErr;
+      }
+    }
   }
 
-  throw new Error('Video processing timed out on Gemini Free Tier. Please try a shorter clip.');
+  throw new Error(
+    `Gemini Files API file did not reach ACTIVE state within ${Math.round(FILES_POLL_MAX_WAIT_MS / 1000)}s. Please try again or use a standard H.264 MP4 clip.`,
+  );
+}
+
+export interface VideoAnalysisProgressUpdate {
+  stage: 'processing' | 'analyzing';
+  message: string;
+  percent: number;
+  geminiFileState?: string;
+  transportMode?: 'files-api' | 'inline';
 }
 
 export async function analyzeUploadedVideo(params: {
@@ -706,8 +874,9 @@ export async function analyzeUploadedVideo(params: {
   fileSizeBytes: number;
   durationSeconds?: number;
   outputLanguage: SeoOutputLanguage;
-  onProgress?: (stage: string, percent: number) => void;
+  onProgress?: (update: VideoAnalysisProgressUpdate) => void;
 }): Promise<VideoAnalysisResult> {
+  const pipelineStart = Date.now();
   const ai = getFreeTierClient();
   const prompt = buildAnalysisPrompt(
     params.outputLanguage,
@@ -719,7 +888,16 @@ export async function analyzeUploadedVideo(params: {
   let videoPart: Record<string, unknown>;
 
   try {
-    params.onProgress?.('Optimizing video for fast Gemini Free Tier analysis...', 58);
+    const originalOver10Mb = params.fileSizeBytes > FILES_API_THRESHOLD_BYTES;
+
+    params.onProgress?.({
+      stage: 'processing',
+      message: 'Optimizing video stream for fast Gemini Free Tier processing...',
+      percent: 44,
+      transportMode: originalOver10Mb ? 'files-api' : 'inline',
+    });
+
+    const optStart = Date.now();
     const prepared = await prepareVideoForFreeTier({
       inputPath: params.filePath,
       mimeType: params.mimeType,
@@ -727,25 +905,30 @@ export async function analyzeUploadedVideo(params: {
       allowedBaseDir: path.dirname(params.filePath),
     });
     optimizedCleanupPath = prepared.cleanupPath;
+    console.log(
+      `[SUPER EDIT Video] original=${(params.fileSizeBytes / (1024 * 1024)).toFixed(2)}MB prepared=${(prepared.sizeBytes / 1024).toFixed(1)}KB optimized=${prepared.wasOptimized} optMs=${Date.now() - optStart}`,
+    );
 
-    // Fast path: <= 8 MB (including optimized 14–40 MB phone clips) goes directly via inlineData,
-    // avoiding slow Files API upload/polling stalls while preserving audio and visual scenes.
-    if (prepared.sizeBytes <= 8 * 1024 * 1024) {
-      params.onProgress?.('Sending video to Gemini Free Tier multimodal model...', 70);
-      const buffer = await fs.readFile(prepared.filePath);
-      videoPart = {
-        inlineData: {
-          mimeType: prepared.mimeType,
-          data: buffer.toString('base64'),
-        },
-      };
-    } else {
-      params.onProgress?.('Uploading video via Gemini Files API...', 68);
+    // Strictly use Gemini Files API for any video > 10 MB (original or prepared)
+    // and never fall back to inlineData for files over 10 MB.
+    const mustUseFilesApi =
+      originalOver10Mb || prepared.sizeBytes > FILES_API_THRESHOLD_BYTES;
+
+    if (mustUseFilesApi) {
       try {
         const activeFile = await uploadAndWaitForActiveFile(
           ai,
           prepared.filePath,
           prepared.mimeType,
+          (message, percent, fileState) => {
+            params.onProgress?.({
+              stage: 'processing',
+              message,
+              percent,
+              geminiFileState: fileState,
+              transportMode: 'files-api',
+            });
+          },
         );
         uploadedFileName = activeFile.name;
         videoPart = {
@@ -755,35 +938,63 @@ export async function analyzeUploadedVideo(params: {
           },
         };
       } catch (uploadErr) {
-        if (prepared.sizeBytes <= 14 * 1024 * 1024) {
-          const buffer = await fs.readFile(prepared.filePath);
-          videoPart = {
-            inlineData: {
-              mimeType: prepared.mimeType,
-              data: buffer.toString('base64'),
-            },
-          };
-        } else {
-          const info = classifyGeminiError(uploadErr, 'files.upload');
-          throw new FreeTierApiError(
-            info.message,
-            info.status,
-            info.code,
-            false,
-            info.apiError,
-            'files.upload',
-          );
-        }
+        const info = classifyGeminiError(uploadErr, 'files.upload');
+        throw new FreeTierApiError(
+          info.message,
+          info.status,
+          info.code,
+          false,
+          info.apiError,
+          'files.upload',
+        );
       }
+    } else {
+      params.onProgress?.({
+        stage: 'processing',
+        message: 'Prepared compact video (< 10 MB). Sending directly to Gemini Free Tier...',
+        percent: 64,
+        geminiFileState: 'READY',
+        transportMode: 'inline',
+      });
+      const buffer = await fs.readFile(prepared.filePath);
+      videoPart = {
+        inlineData: {
+          mimeType: prepared.mimeType,
+          data: buffer.toString('base64'),
+        },
+      };
     }
 
-    params.onProgress?.('Analyzing scenes, dialogue, audio, SEO, and missing parts...', 82);
-    const { text, modelUsed } = await runWithFreeTierModels(ai, [
-      videoPart,
-      { text: prompt },
-    ]);
+    params.onProgress?.({
+      stage: 'analyzing',
+      message: 'Gemini 3.5 Flash Lite is analyzing scenes, dialogue, audio, SEO, and missing parts...',
+      percent: 76,
+      geminiFileState: 'ACTIVE',
+      transportMode: mustUseFilesApi ? 'files-api' : 'inline',
+    });
 
-    params.onProgress?.('Validating structured JSON SEO output...', 94);
+    const { text, modelUsed } = await runWithFreeTierModels(
+      ai,
+      [videoPart, { text: prompt }],
+      (retryNote) => {
+        params.onProgress?.({
+          stage: 'analyzing',
+          message: retryNote,
+          percent: 80,
+          geminiFileState: 'ACTIVE',
+          transportMode: mustUseFilesApi ? 'files-api' : 'inline',
+        });
+      },
+    );
+
+    params.onProgress?.({
+      stage: 'analyzing',
+      message: 'Validating structured SEO titles, scenes, and thumbnail concepts...',
+      percent: 93,
+      geminiFileState: 'ACTIVE',
+      transportMode: mustUseFilesApi ? 'files-api' : 'inline',
+    });
+
     let parsed: Record<string, unknown>;
     try {
       parsed = parseModelJson(text);
@@ -799,7 +1010,7 @@ export async function analyzeUploadedVideo(params: {
       );
     }
 
-    return normalizeParsedResult(parsed, {
+    const normalized = normalizeParsedResult(parsed, {
       sourceType: 'upload',
       sourceLabel: params.originalName,
       outputLanguage: params.outputLanguage,
@@ -807,6 +1018,33 @@ export async function analyzeUploadedVideo(params: {
       fileSizeBytes: params.fileSizeBytes,
       durationSeconds: params.durationSeconds,
     });
+
+    // Strict verification: never report success if Gemini did not return real analysis/SEO data
+    if (!normalized.videoAnalysis.summary && normalized.videoAnalysis.scenes.length === 0) {
+      throw new FreeTierApiError(
+        'Gemini returned an incomplete video analysis. Please retry.',
+        502,
+        'ANALYSIS_FAILED',
+        false,
+        `Empty videoAnalysis returned by ${modelUsed}`,
+        modelUsed,
+      );
+    }
+    if (normalized.seo.titles.length === 0 && !normalized.seo.recommendedTitle) {
+      throw new FreeTierApiError(
+        'Gemini returned incomplete SEO metadata. Please retry.',
+        502,
+        'ANALYSIS_FAILED',
+        false,
+        `Empty seo payload returned by ${modelUsed}`,
+        modelUsed,
+      );
+    }
+
+    console.log(
+      `[SUPER EDIT Video] COMPLETE model=${modelUsed} transport=${mustUseFilesApi ? 'files-api' : 'inline'} totalMs=${Date.now() - pipelineStart}`,
+    );
+    return normalized;
   } finally {
     if (optimizedCleanupPath) {
       await fs.unlink(optimizedCleanupPath).catch(() => {});
